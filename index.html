@@ -33,11 +33,12 @@
 <script type="text/babel" data-presets="env,react">
 const { useState, useEffect, useRef, useMemo } = React;
 
-const APP_VERSION = '1.5';
+const APP_VERSION = '1.6';
 
 const store = {
-  get: (k) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch (e) { return null; } },
-  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { console.error('Save failed', e); return false; } }
+  getRaw: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  setRaw: (k, v) => { try { localStorage.setItem(k, v); return true; } catch (e) { console.error('Save failed', e); return false; } },
+  del: (k) => { try { localStorage.removeItem(k); } catch (e) {} }
 };
 
 const Icon = ({ className = "w-5 h-5", strokeWidth = 2, children }) => (
@@ -79,6 +80,13 @@ const QrCode = (p) => <Icon {...p}><rect width="5" height="5" x="3" y="3" rx="1"
 const Clock = (p) => <Icon {...p}><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></Icon>;
 
 const STORAGE_KEY = 'print_shop_v2';
+const COPY_KEY = 'print_shop_v2_copy';          // automatic copy of the shop, refreshed at most once a day
+const COPY_AT_KEY = 'print_shop_v2_copy_at';
+const BACKUP_AT_KEY = 'print_shop_backup_at';   // when the last backup file was made on this device
+const SNOOZE_KEY = 'print_shop_backup_snooze';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BACKUP_EVERY_DAYS = 7;
+const MAX_COLORS = 4;                           // the printer has 4 toolheads
 const FILAMENT_TYPES = ['PLA', 'PLA Matte', 'PLA Silk', 'PETG', 'TPU', 'ABS', 'Other'];
 const COLOR_PRESETS = ['#F9FAFB','#1F2937','#3B82F6','#6B7280','#F97316','#DC2626','#10B981','#A855F7','#EC4899','#EAB308','#38BDF8','#84CC16'];
 
@@ -147,6 +155,68 @@ const avgCostPerGram = (filaments) => {
   return totalG > 0 ? totalCost / totalG : 0;
 };
 
+const spoolCostPerGram = (f) => (f && f.spoolSizeG > 0) ? (f.costPerSpool || 0) / f.spoolSizeG : 0;
+
+// Moving average: what is left on the spool at its price, plus what was just bought at the price paid.
+const priceAfterRestock = (f, gramsAdded, costPaid) => {
+  if (!(costPaid > 0) || !(gramsAdded > 0) || !(f.spoolSizeG > 0)) return {};
+  const left = Math.max(0, f.currentG || 0);
+  const perGram = (left * spoolCostPerGram(f) + costPaid) / (left + gramsAdded);
+  return { costPerSpool: round2(perGram * f.spoolSizeG), lastPaid: round2(costPaid / gramsAdded * f.spoolSizeG) };
+};
+
+const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+const isListOfObj = (x) => x == null || (Array.isArray(x) && x.every(isObj));
+const looksLikeShop = (d) => isObj(d) && (d.settings == null || isObj(d.settings)) && isListOfObj(d.filaments) && isListOfObj(d.products) && isListOfObj(d.transactions);
+
+// Reads saved text without ever writing. 'bad' means there is data, but it can't be read.
+const readShop = (raw) => {
+  if (!raw) return { status: 'empty' };
+  try {
+    const obj = JSON.parse(raw);
+    if (obj === null) return { status: 'empty' };
+    if (!looksLikeShop(obj)) return { status: 'bad' };
+    return { status: 'ok', data: migrate(obj) };
+  } catch (e) {
+    console.error('Load failed', e);
+    return { status: 'bad' };
+  }
+};
+
+// The daily copy is a spare: if space runs out, it gives way to the real data.
+const saveShop = (data) => {
+  const text = JSON.stringify(data);
+  if (store.setRaw(STORAGE_KEY, text)) return true;
+  if (store.getRaw(COPY_KEY) == null) return false;
+  store.del(COPY_KEY); store.del(COPY_AT_KEY);
+  return store.setRaw(STORAGE_KEY, text);
+};
+const refreshCopy = (raw) => {
+  const at = Number(store.getRaw(COPY_AT_KEY)) || 0;
+  if (store.getRaw(COPY_KEY) != null && Date.now() - at < DAY_MS) return;
+  if (store.setRaw(COPY_KEY, raw)) store.setRaw(COPY_AT_KEY, String(Date.now()));
+};
+
+const fileStamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+const isAppleTouch = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// iPhone and iPad: share sheet ("Save to Files"). Everywhere else: normal download. Resolves to false if the person cancels.
+const saveFile = async (text, name) => {
+  if (isAppleTouch() && navigator.canShare && typeof File === 'function') {
+    try {
+      const file = new File([text], name, { type: 'application/json' });
+      if (navigator.canShare({ files: [file] })) { await navigator.share({ files: [file] }); return true; }
+    } catch (e) {
+      if (e && e.name === 'AbortError') return false;
+    }
+  }
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return true;
+};
+
 const migrate = (data) => {
   const settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
   const thru = settings.printerThroughputGPerHr || 20;
@@ -160,10 +230,14 @@ const migrate = (data) => {
 };
 
 const productCost = (product, filaments, settings) => {
-  const grams = product.filamentGrams || 0;
   const hours = product.printHours || 0;
   const cpg = avgCostPerGram(filaments);
-  const filament = grams * cpg;
+  // Colors with a spool use that spool's price. Without one (or if the spool was deleted), the average price.
+  const colors = product.colors || [];
+  const grams = colors.length > 0 ? colors.reduce((s, c) => s + (c.grams || 0), 0) : (product.filamentGrams || 0);
+  const filament = colors.length > 0
+    ? colors.reduce((s, c) => { const f = c.filamentId && filaments.find(x => x.id === c.filamentId); return s + (c.grams || 0) * (f ? spoolCostPerGram(f) : cpg); }, 0)
+    : grams * cpg;
   const electricity = (settings.printerPowerW / 1000) * hours * (settings.electricityRate || 0);
   const maintenance = filament * ((settings.maintenancePct || 0) / 100);
   const other = (product.otherMaterials || []).reduce((s, m) => s + (parseFloat(m.cost) || 0), 0);
@@ -369,8 +443,9 @@ function CheckoutModal({ open, onClose, data, cart, setCart, onComplete }) {
   const [showDiscount, setShowDiscount] = useState(false);
   const [discType, setDiscType] = useState('%');
   const [discValStr, setDiscValStr] = useState('');
+  const [receipt, setReceipt] = useState(null);
 
-  useEffect(() => { if (open) { setStage('cart'); setPaymentMethod(null); setCashStr(''); setShowDiscount(false); setDiscType('%'); setDiscValStr(''); } }, [open]);
+  useEffect(() => { if (open) { setStage('cart'); setReceipt(null); setPaymentMethod(null); setCashStr(''); setShowDiscount(false); setDiscType('%'); setDiscValStr(''); } }, [open]);
 
   const cartItems = cart.map(c => { const p = data.products.find(x => x.id === c.productId); return p ? { ...p, qty: c.qty } : null; }).filter(Boolean);
   const subtotal = round2(cartItems.reduce((s, i) => s + i.price * i.qty, 0));
@@ -399,6 +474,8 @@ function CheckoutModal({ open, onClose, data, cart, setCart, onComplete }) {
   };
   const finishSale = () => {
     const discountInfo = discountAmount > 0 ? { type: discType, value: discVal, amount: discountAmount } : null;
+    // Keep the numbers: completing the sale empties the cart, and the totals above go back to 0.
+    setReceipt({ total, change: paymentMethod === 'cash' ? change : 0, method: paymentMethod });
     onComplete(cartItems, total, subtotal, discountInfo, paymentMethod || 'cash');
     setStage('done');
     setTimeout(() => onClose(), 1800);
@@ -531,12 +608,12 @@ function CheckoutModal({ open, onClose, data, cart, setCart, onComplete }) {
         </div>
       )}
 
-      {stage === 'done' && (
+      {stage === 'done' && receipt && (
         <div className="text-center py-10">
           <div className="w-24 h-24 rounded-full bg-emerald-100 flex items-center justify-center mx-auto mb-4 animate-bounce-in"><Check className="w-12 h-12 text-emerald-600" strokeWidth={3} /></div>
           <h3 className="text-3xl font-extrabold text-slate-900 mb-2">Nice sale! 🎉</h3>
-          <p className="text-slate-600 text-lg">{fmt$(total)} {paymentMethod === 'venmo' ? 'received via Venmo' : 'in cash'}</p>
-          {paymentMethod === 'cash' && change > 0 && <p className="text-slate-500 mt-2">Give back {fmt$(change)} in change</p>}
+          <p className="text-slate-600 text-lg">{fmt$(receipt.total)} {receipt.method === 'venmo' ? 'received via Venmo' : 'in cash'}</p>
+          {receipt.change > 0 && <p className="text-slate-900 text-xl font-bold mt-2">Give back {fmt$(receipt.change)} in change</p>}
         </div>
       )}
     </Modal>
@@ -552,14 +629,11 @@ function PrintsScreen({ data, update }) {
     setShowForm(false); setEditing(null);
   };
   const deleteProduct = (id) => { if (confirm('Delete this print?')) update(prev => ({ ...prev, products: prev.products.filter(p => p.id !== id) })); };
-  const printMore = (productId, qty, filamentId) => {
+  const printMore = (productId, qty, usage) => {
     update(prev => {
       const product = prev.products.find(p => p.id === productId);
       if (!product) return prev;
-      const gramsUsed = (product.filamentGrams || 0) * qty;
-      const newFilaments = (filamentId && gramsUsed > 0)
-        ? prev.filaments.map(f => f.id === filamentId ? { ...f, currentG: Math.max(0, f.currentG - gramsUsed) } : f)
-        : prev.filaments;
+      const newFilaments = prev.filaments.map(f => usage[f.id] > 0 ? { ...f, currentG: Math.max(0, f.currentG - usage[f.id]) } : f);
       const newProducts = prev.products.map(p => p.id === productId ? { ...p, stock: p.stock + qty } : p);
       return { ...prev, filaments: newFilaments, products: newProducts };
     });
@@ -620,19 +694,24 @@ function ProductFormModal({ open, onClose, onSave, editing, filaments, settings 
   const [name, setName] = useState('');
   const [photo, setPhoto] = useState('');
   const [price, setPrice] = useState('');
-  const [grams, setGrams] = useState('');
+  const [colors, setColors] = useState([]);
   const [hours, setHours] = useState('');
   const [otherMaterials, setOtherMaterials] = useState([]);
   useEffect(() => {
     if (open) {
       setName((editing && editing.name) || ''); setPhoto((editing && editing.photo) || ''); setPrice(editing && editing.price ? String(editing.price) : '');
-      setGrams(editing && editing.filamentGrams ? String(editing.filamentGrams) : '');
+      const saved = (editing && editing.colors && editing.colors.length > 0) ? editing.colors : [{ filamentId: null, grams: (editing && editing.filamentGrams) || 0 }];
+      setColors(saved.map(c => ({ id: uid('col'), filamentId: c.filamentId && filaments.some(f => f.id === c.filamentId) ? c.filamentId : '', grams: c.grams ? String(c.grams) : '' })));
       setHours(editing && editing.printHours ? String(editing.printHours) : '');
       setOtherMaterials(editing && editing.otherMaterials ? editing.otherMaterials.map(m => ({ ...m, cost: String(m.cost) })) : []);
     }
   }, [open, editing]);
   const valid = name.trim() && parseFloat(price) > 0;
-  const previewProduct = { filamentGrams: parseFloat(grams) || 0, printHours: parseFloat(hours) || 0, otherMaterials };
+  const cleanColors = colors.map(c => ({ filamentId: c.filamentId || null, grams: parseFloat(c.grams) || 0 })).filter(c => c.grams > 0);
+  const totalGrams = round2(cleanColors.reduce((s, c) => s + c.grams, 0));
+  const hasSpool = cleanColors.some(c => c.filamentId);
+  const updColor = (id, key, val) => setColors(prev => prev.map(c => c.id === id ? { ...c, [key]: val } : c));
+  const previewProduct = { filamentGrams: totalGrams, colors: cleanColors, printHours: parseFloat(hours) || 0, otherMaterials };
   const cost = productCost(previewProduct, filaments, settings);
   const cpg = avgCostPerGram(filaments);
   const priceNum = parseFloat(price) || 0;
@@ -642,7 +721,8 @@ function ProductFormModal({ open, onClose, onSave, editing, filaments, settings 
   const delOther = (id) => setOtherMaterials(prev => prev.filter(m => m.id !== id));
   const handleSave = () => onSave({
     name: name.trim(), photo, price: parseFloat(price) || 0,
-    filamentGrams: parseFloat(grams) || 0,
+    filamentGrams: totalGrams,
+    ...(hasSpool ? { colors: cleanColors } : {}),
     printHours: parseFloat(hours) || 0,
     otherMaterials: otherMaterials.filter(m => m.name.trim() && parseFloat(m.cost) > 0).map(m => ({ id: m.id, name: m.name.trim(), cost: parseFloat(m.cost) }))
   });
@@ -654,7 +734,35 @@ function ProductFormModal({ open, onClose, onSave, editing, filaments, settings 
 
       <div className="bg-slate-50 rounded-2xl p-4 mb-4">
         <div className="text-sm font-bold text-slate-700 mb-3 flex items-center gap-1.5"><Receipt className="w-4 h-4" /> Recipe (Bill of Materials)</div>
-        <Input label="Filament used" value={grams} onChange={(v) => setGrams(v.replace(/[^\d.]/g,''))} type="number" suffix="g" hint={'Costed at average filament price: ' + fmt$2(cpg) + '/g'} />
+        <div className="mb-4">
+          <div className="flex items-center justify-between mb-2">
+            <label className="text-sm font-semibold text-slate-700">Filament used</label>
+            {colors.length < MAX_COLORS && <button type="button" onClick={() => setColors(prev => [...prev, { id: uid('col'), filamentId: '', grams: '' }])} className="text-blue-600 text-sm font-bold flex items-center gap-1"><Plus className="w-4 h-4" /> Add color</button>}
+          </div>
+          <div className="space-y-2">
+            {colors.map(c => {
+              const spool = filaments.find(f => f.id === c.filamentId);
+              return (
+                <div key={c.id}>
+                  <div className="flex items-center gap-2">
+                    <div className="w-6 h-6 rounded-full border-2 border-slate-200 flex-shrink-0" style={{ backgroundColor: spool ? spool.colorHex : '#fff' }} />
+                    <select aria-label="Spool" value={c.filamentId} onChange={e => updColor(c.id, 'filamentId', e.target.value)} className="flex-1 min-w-0 px-3 py-2 text-base border-2 border-slate-200 rounded-xl focus:border-blue-500 focus:outline-none bg-white">
+                      <option value="">Any spool (average price)</option>
+                      {filaments.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+                    </select>
+                    <div className="relative w-24 flex-shrink-0">
+                      <input aria-label="Grams" type="number" inputMode="decimal" value={c.grams} onChange={e => updColor(c.id, 'grams', e.target.value.replace(/[^\d.]/g,''))} placeholder="0" className="w-full pl-3 pr-7 py-2 text-base border-2 border-slate-200 rounded-xl focus:border-blue-500 focus:outline-none bg-white" />
+                      <span className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 font-semibold pointer-events-none">g</span>
+                    </div>
+                    {colors.length > 1 && <button type="button" aria-label="Remove color" onClick={() => setColors(prev => prev.filter(x => x.id !== c.id))} className="w-9 h-9 rounded-lg bg-slate-200 flex items-center justify-center flex-shrink-0"><X className="w-4 h-4 text-slate-500" /></button>}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-1 ml-8">{spool ? spool.name + ' · ' + fmt$2(spoolCostPerGram(spool) * 1000) + '/kg' : fmt$2(cpg * 1000) + '/kg average'}</p>
+                </div>
+              );
+            })}
+          </div>
+          <p className="text-xs text-slate-500 mt-1">Pick the spool of each color (up to {MAX_COLORS}) for the exact cost.</p>
+        </div>
         <Input label="Print time" value={hours} onChange={(v) => setHours(v.replace(/[^\d.]/g,''))} type="number" step="0.1" suffix="hours" hint="From the slicer's estimate (drives electricity cost)" />
         <div>
           <div className="flex items-center justify-between mb-2">
@@ -703,14 +811,17 @@ function ProductFormModal({ open, onClose, onSave, editing, filaments, settings 
 
 function PrintMoreModal({ open, onClose, product, filaments, onPrint }) {
   const [qty, setQty] = useState(1);
-  const [filamentId, setFilamentId] = useState('skip');
-  useEffect(() => { if (open) { setQty(1); setFilamentId('skip'); } }, [open]);
+  const [spools, setSpools] = useState([]);
+  const recipe = !product ? [] : (product.colors && product.colors.length > 0) ? product.colors : [{ filamentId: null, grams: product.filamentGrams || 0 }];
+  useEffect(() => { if (open) { setQty(1); setSpools(recipe.map(c => c.filamentId && filaments.some(f => f.id === c.filamentId) ? c.filamentId : 'skip')); } }, [open]);
   if (!product) return null;
-  const gramsNeeded = (product.filamentGrams || 0) * qty;
-  const selectedFil = filaments.find(f => f.id === filamentId);
-  const enough = !selectedFil || selectedFil.currentG >= gramsNeeded;
+  const multi = recipe.length > 1;
+  const usage = {};
+  recipe.forEach((c, i) => { const id = spools[i]; if (id && id !== 'skip') usage[id] = (usage[id] || 0) + (c.grams || 0) * qty; });
+  const used = filaments.filter(f => usage[f.id] != null);
+  const enough = used.every(f => f.currentG >= usage[f.id]);
   return (
-    <Modal open={open} onClose={onClose} title="Print More" maxW="max-w-md" footer={<Btn variant="success" size="lg" className="w-full" disabled={!enough} onClick={() => onPrint(product.id, qty, filamentId === 'skip' ? null : filamentId)}><Printer className="w-5 h-5" /> Print {qty} {product.name}</Btn>}>
+    <Modal open={open} onClose={onClose} title="Print More" maxW="max-w-md" footer={<Btn variant="success" size="lg" className="w-full" disabled={!enough} onClick={() => onPrint(product.id, qty, usage)}><Printer className="w-5 h-5" /> Print {qty} {product.name}</Btn>}>
       <div className="flex items-center gap-3 mb-5">
         <div className="w-20 h-20 rounded-2xl bg-slate-100 overflow-hidden flex-shrink-0">{product.photo ? <img src={product.photo} alt="" className="w-full h-full object-cover" /> : <div className="w-full h-full flex items-center justify-center text-3xl">📦</div>}</div>
         <div>
@@ -722,22 +833,32 @@ function PrintMoreModal({ open, onClose, product, filaments, onPrint }) {
       <label className="block text-sm font-semibold text-slate-700 mb-2">How many to print?</label>
       <NumberStepper value={qty} onChange={setQty} min={1} max={99} />
       <div className="mt-5">
-        <label className="block text-sm font-semibold text-slate-700 mb-2">Which spool did you use? <span className="text-slate-400 font-normal">(deducts {fmtG(gramsNeeded)})</span></label>
-        <select value={filamentId} onChange={e => setFilamentId(e.target.value)} className="w-full px-4 py-3 text-base border-2 border-slate-200 rounded-2xl focus:border-blue-500 focus:outline-none bg-white">
-          <option value="skip">Skip — I'll weigh &amp; adjust later</option>
-          {filaments.map(f => (
-            <option key={f.id} value={f.id}>{f.name} ({fmtG(f.currentG)} left)</option>
+        <label className="block text-sm font-semibold text-slate-700 mb-2">{multi ? 'Which spools did you use?' : 'Which spool did you use?'}</label>
+        <div className="space-y-2">
+          {recipe.map((c, i) => (
+            <div key={i}>
+              <div className="text-xs text-slate-500 mb-1">{multi ? 'Color ' + (i + 1) + ' · ' : ''}deducts {fmtG((c.grams || 0) * qty)}</div>
+              <select value={spools[i] || 'skip'} onChange={e => { const v = e.target.value; setSpools(prev => recipe.map((_, j) => j === i ? v : (prev[j] || 'skip'))); }} className="w-full px-4 py-3 text-base border-2 border-slate-200 rounded-2xl focus:border-blue-500 focus:outline-none bg-white">
+                <option value="skip">Skip — I'll weigh &amp; adjust later</option>
+                {filaments.map(f => (
+                  <option key={f.id} value={f.id}>{f.name} ({fmtG(f.currentG)} left)</option>
+                ))}
+              </select>
+            </div>
           ))}
-        </select>
-        {selectedFil && (
-          <div className={`mt-2 rounded-2xl p-3 text-sm font-semibold flex items-center gap-2 ${enough ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>
-            {enough ? <Check className="w-4 h-4" strokeWidth={3} /> : <AlertTriangle className="w-4 h-4" />}
-            {enough ? <span>Will deduct {fmtG(gramsNeeded)} → {fmtG(selectedFil.currentG - gramsNeeded)} left</span> : <span>Not enough! Only {fmtG(selectedFil.currentG)} available.</span>}
-          </div>
-        )}
-        {filamentId === 'skip' && (
+        </div>
+        {used.map(f => {
+          const ok = f.currentG >= usage[f.id];
+          return (
+            <div key={f.id} className={`mt-2 rounded-2xl p-3 text-sm font-semibold flex items-center gap-2 ${ok ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-700'}`}>
+              {ok ? <Check className="w-4 h-4 flex-shrink-0" strokeWidth={3} /> : <AlertTriangle className="w-4 h-4 flex-shrink-0" />}
+              {ok ? <span>{f.name}: {fmtG(usage[f.id])} used → {fmtG(f.currentG - usage[f.id])} left</span> : <span>Not enough {f.name}! Only {fmtG(f.currentG)} available.</span>}
+            </div>
+          );
+        })}
+        {recipe.some((c, i) => !spools[i] || spools[i] === 'skip') && (
           <div className="mt-2 bg-blue-50 rounded-2xl p-3 text-xs text-blue-900">
-            💡 Good for multicolor prints. Stock goes up, but no spool is deducted — weigh your spools later and use <b>Adjust</b> to stay accurate.
+            💡 Stock goes up, but a skipped spool is not deducted — weigh it later and use <b>Adjust</b>. For multicolor prints, tap the pencil on the print and pick up to {MAX_COLORS} spools.
           </div>
         )}
       </div>
@@ -752,12 +873,12 @@ function FilamentsScreen({ data, update }) {
   const [adjustId, setAdjustId] = useState(null);
   const [typeFilter, setTypeFilter] = useState('all');
   const saveFilament = (fil) => {
-    update(prev => editing ? { ...prev, filaments: prev.filaments.map(f => f.id === editing.id ? { ...fil, id: editing.id, currentG: editing.currentG } : f) } : { ...prev, filaments: [...prev.filaments, { ...fil, id: uid('fil'), currentG: fil.spoolSizeG }] });
+    update(prev => editing ? { ...prev, filaments: prev.filaments.map(f => f.id === editing.id ? { ...fil, id: editing.id, currentG: editing.currentG, ...(f.lastPaid != null && fil.costPerSpool === f.costPerSpool && fil.spoolSizeG === f.spoolSizeG ? { lastPaid: f.lastPaid } : {}) } : f) } : { ...prev, filaments: [...prev.filaments, { ...fil, id: uid('fil'), currentG: fil.spoolSizeG }] });
     setShowForm(false); setEditing(null);
   };
   const deleteFilament = (id) => { if (confirm('Delete this filament?')) update(prev => ({ ...prev, filaments: prev.filaments.filter(f => f.id !== id) })); };
   const restock = (id, gramsAdded, costPaid) => {
-    update(prev => ({ ...prev, filaments: prev.filaments.map(f => f.id === id ? { ...f, currentG: f.currentG + gramsAdded } : f), transactions: costPaid > 0 ? [{ id: uid('tx'), type: 'restock', amount: -costPaid, description: 'Restocked ' + ((prev.filaments.find(f => f.id === id) || {}).name || '') + ' (+' + fmtG(gramsAdded) + ')', date: Date.now() }, ...prev.transactions] : prev.transactions }));
+    update(prev => ({ ...prev, filaments: prev.filaments.map(f => f.id === id ? { ...f, currentG: f.currentG + gramsAdded, ...priceAfterRestock(f, gramsAdded, costPaid) } : f), transactions: costPaid > 0 ? [{ id: uid('tx'), type: 'restock', amount: -costPaid, description: 'Restocked ' + ((prev.filaments.find(f => f.id === id) || {}).name || '') + ' (+' + fmtG(gramsAdded) + ')', date: Date.now() }, ...prev.transactions] : prev.transactions }));
     setRestockId(null);
   };
   const adjust = (id, newG) => {
@@ -832,7 +953,7 @@ function FilamentsScreen({ data, update }) {
                           <div className="w-14 h-14 rounded-2xl border-4 border-white shadow-md flex-shrink-0" style={{ backgroundColor: f.colorHex }} />
                           <div className="flex-1 min-w-0">
                             <div className="font-bold text-slate-900 text-lg truncate">{f.name}</div>
-                            <div className="text-xs text-slate-500">{f.brand} • {f.type}</div>
+                            <div className="text-xs text-slate-500">{f.brand} • {f.type} • {fmt$2(spoolCostPerGram(f) * 1000)}/kg</div>
                           </div>
                           <div className="text-right">
                             <div className="text-2xl font-extrabold text-slate-900">{fmtG(f.currentG)}</div>
@@ -912,7 +1033,7 @@ function FilamentFormModal({ open, onClose, onSave, editing }) {
 function RestockModal({ open, onClose, filament, onRestock }) {
   const [grams, setGrams] = useState('');
   const [cost, setCost] = useState('');
-  useEffect(() => { if (open && filament) { setGrams(String(filament.spoolSizeG)); setCost(String(filament.costPerSpool || 0)); } }, [open, filament]);
+  useEffect(() => { if (open && filament) { setGrams(String(filament.spoolSizeG)); setCost(String(filament.lastPaid || filament.costPerSpool || 0)); } }, [open, filament]);
   if (!filament) return null;
   const gNum = parseInt(grams || '0', 10);
   const cNum = parseFloat(cost || '0') || 0;
@@ -928,7 +1049,7 @@ function RestockModal({ open, onClose, filament, onRestock }) {
       </div>
       <Input label="How many grams did you buy?" value={grams} onChange={(v) => setGrams(v.replace(/[^\d]/g,''))} type="number" suffix="g" />
       <Input label="How much did it cost?" value={cost} onChange={(v) => setCost(v.replace(/[^\d.]/g,''))} type="number" step="0.01" prefix="$" hint="Tracked as expense in My Money" />
-      <div className="bg-blue-50 rounded-2xl p-3 text-sm text-blue-900">After restocking: <b>{fmtG(filament.currentG + gNum)}</b> total</div>
+      <div className="bg-blue-50 rounded-2xl p-3 text-sm text-blue-900">After restocking: <b>{fmtG(filament.currentG + gNum)}</b> total{priceAfterRestock(filament, gNum, cNum).costPerSpool != null && <span>, average cost <b>{fmt$2(priceAfterRestock(filament, gNum, cNum).costPerSpool / filament.spoolSizeG * 1000)}/kg</b></span>}</div>
     </Modal>
   );
 }
@@ -1211,7 +1332,54 @@ function StatsScreen({ data }) {
   );
 }
 
-function SettingsScreen({ data, update, onReset, onImport }) {
+// Shared by Settings and the recovery screen.
+const pickBackup = (e, onImport) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    try {
+      const obj = JSON.parse(ev.target.result);
+      if (!looksLikeShop(obj) || !obj.filaments || !obj.products || !obj.transactions || !obj.settings) {
+        alert("That doesn't look like a Print Shop backup file."); return;
+      }
+      const shop = migrate(obj);
+      const msg = 'Restore from this backup?\n\nContains: ' + obj.filaments.length + ' filaments, ' + obj.products.length + ' prints, ' + obj.transactions.length + ' transactions\n\nThis will REPLACE all current data and cannot be undone.';
+      if (!confirm(msg)) return;
+      onImport(shop);
+      alert('Backup restored!');
+    } catch (err) {
+      alert("Could not read this file. Make sure it's a valid Print Shop backup.");
+    }
+  };
+  reader.readAsText(file);
+  e.target.value = '';
+};
+
+function RecoveryScreen({ raw, onUse, onStartNew }) {
+  const inputRef = useRef(null);
+  const copy = useMemo(() => readShop(store.getRaw(COPY_KEY)), []);
+  const copyAt = Number(store.getRaw(COPY_AT_KEY)) || 0;
+  const hasCopy = copy.status === 'ok';
+  return (
+    <div className="min-h-screen bg-slate-50 p-4 flex items-center justify-center">
+      <div className="bg-white rounded-3xl shadow-xl p-6 max-w-md w-full">
+        <div className="w-16 h-16 rounded-full bg-amber-100 flex items-center justify-center mb-4"><AlertTriangle className="w-8 h-8 text-amber-600" /></div>
+        <h2 className="text-2xl font-bold text-slate-900 mb-2">Your shop data can't be read</h2>
+        <p className="text-slate-600 mb-5">Nothing was erased. Save the damaged file first, then bring your shop back.</p>
+        <div className="space-y-2">
+          <Btn variant="outline" className="w-full" onClick={() => saveFile(raw, 'print-shop-damaged-' + fileStamp() + '.json')}><Download className="w-5 h-5" /> Save damaged file</Btn>
+          {hasCopy && <Btn variant="success" className="w-full" onClick={() => { if (confirm('Use the automatic copy? Anything done after it was made will be missing.')) onUse(copy.data); }}><RefreshCw className="w-5 h-5" /> Use copy from {new Date(copyAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</Btn>}
+          <Btn variant={hasCopy ? 'outline' : 'success'} className="w-full" onClick={() => inputRef.current && inputRef.current.click()}><Upload className="w-5 h-5" /> Restore a backup file</Btn>
+          <input ref={inputRef} type="file" accept="application/json,.json" onChange={e => pickBackup(e, onUse)} className="hidden" />
+          <button onClick={() => { if (confirm('Start an empty shop? The damaged data on this device will be replaced.')) onStartNew(); }} className="w-full py-2.5 text-red-500 font-bold text-sm">Start an empty shop</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingsScreen({ data, update, onReset, onImport, onBackup, backupAt }) {
   const [shopName, setShopName] = useState(data.settings.shopName);
   const [startBal, setStartBal] = useState(String(data.settings.startingBalance));
   const [eRate, setERate] = useState(String(data.settings.electricityRate));
@@ -1241,35 +1409,7 @@ function SettingsScreen({ data, update, onReset, onImport }) {
     setQrBusy(false);
     e.target.value = '';
   };
-  const exportData = () => {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-    const a = document.createElement('a');
-    a.href = url; a.download = 'print-shop-' + stamp + '.json';
-    a.click(); URL.revokeObjectURL(url);
-  };
-  const importData = (e) => {
-    const file = e.target.files && e.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      try {
-        const obj = JSON.parse(ev.target.result);
-        if (!obj || !Array.isArray(obj.filaments) || !Array.isArray(obj.products) || !Array.isArray(obj.transactions) || !obj.settings) {
-          alert("That doesn't look like a Print Shop backup file."); return;
-        }
-        const msg = 'Restore from this backup?\n\nContains: ' + obj.filaments.length + ' filaments, ' + obj.products.length + ' prints, ' + obj.transactions.length + ' transactions\n\nThis will REPLACE all current data and cannot be undone.';
-        if (!confirm(msg)) return;
-        onImport(obj);
-        alert('Backup restored!');
-      } catch (err) {
-        alert("Could not read this file. Make sure it's a valid Print Shop backup.");
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
-  };
+  const importData = (e) => pickBackup(e, onImport);
   return (
     <div className="p-4 pb-32 max-w-lg mx-auto">
       <h2 className="text-2xl font-bold text-slate-900 mb-4">Settings</h2>
@@ -1281,7 +1421,7 @@ function SettingsScreen({ data, update, onReset, onImport }) {
       </div>
       <div className="bg-white rounded-3xl shadow-sm p-5 mb-4">
         <h3 className="text-lg font-bold text-slate-900 mb-3 flex items-center gap-2"><BarChart3 className="w-5 h-5 text-blue-500" /> Cost Calculation</h3>
-        <p className="text-xs text-slate-500 mb-4">Filament cost uses the average price across all your spools. These settings drive electricity and maintenance.</p>
+        <p className="text-xs text-slate-500 mb-4">Filament cost uses the spools picked in each print, or the average price of all spools when none is picked. These settings drive electricity and maintenance.</p>
         <Input label="Electricity rate" value={eRate} onChange={setERate} type="number" step="0.01" prefix="$" suffix="/kWh" hint="US average is ~$0.16/kWh" />
         <Input label="Printer power draw" value={pPower} onChange={setPPower} type="number" suffix="W" hint="P2S average ~150W during printing" />
         <Input label="Maintenance" value={maintPct} onChange={setMaintPct} type="number" suffix="%" hint="As % of filament cost" />
@@ -1333,10 +1473,11 @@ function SettingsScreen({ data, update, onReset, onImport }) {
         <h3 className="text-lg font-bold text-slate-900 mb-3">Backup &amp; Sync</h3>
         <p className="text-sm text-slate-600 mb-3">Save your shop to a file. Use it as backup, or to copy data to another device.</p>
         <div className="grid grid-cols-2 gap-2 mb-2">
-          <Btn variant="outline" onClick={exportData}><Download className="w-5 h-5" /> Download</Btn>
+          <Btn variant="outline" onClick={onBackup}><Download className="w-5 h-5" /> Download</Btn>
           <Btn variant="outline" onClick={() => fileInputRef.current && fileInputRef.current.click()}><Upload className="w-5 h-5" /> Restore</Btn>
         </div>
         <input ref={fileInputRef} type="file" accept="application/json,.json" onChange={importData} className="hidden" />
+        <p className="text-xs text-slate-500 text-center">Last backup on this device: <b>{backupAt ? new Date(backupAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'never'}</b></p>
         <div className="bg-blue-50 rounded-2xl p-3 mt-3 text-xs text-blue-900 leading-relaxed">
           💡 <b>Sync between devices:</b> tap Download, save to iCloud Drive. On another device, open the URL → Settings → Restore.
         </div>
@@ -1357,21 +1498,25 @@ function App() {
   const [tab, setTab] = useState('sell');
   const [cart, setCart] = useState([]);
   const [showCheckout, setShowCheckout] = useState(false);
+  const [badRaw, setBadRaw] = useState(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [backupAt, setBackupAt] = useState(() => Number(store.getRaw(BACKUP_AT_KEY)) || 0);
+  const [snoozedUntil, setSnoozedUntil] = useState(() => Number(store.getRaw(SNOOZE_KEY)) || 0);
 
   useEffect(() => {
-    try {
-      const saved = store.get(STORAGE_KEY);
-      setData(saved ? migrate(saved) : createSeed());
-    } catch (e) {
-      console.error('Load failed', e);
-      setData(createSeed());
+    const raw = store.getRaw(STORAGE_KEY);
+    const shop = readShop(raw);
+    if (shop.status === 'bad') setBadRaw(raw); // data stays null, so nothing is saved over it
+    else {
+      if (shop.status === 'ok') refreshCopy(raw);
+      setData(shop.status === 'ok' ? shop.data : createSeed());
     }
     setLoaded(true);
   }, []);
 
   useEffect(() => {
     if (!loaded || !data) return;
-    store.set(STORAGE_KEY, data);
+    setSaveFailed(!saveShop(data));
   }, [data, loaded]);
 
   const update = (fn) => setData(prev => fn(prev));
@@ -1404,8 +1549,15 @@ function App() {
   };
 
   const reset = () => { if (confirm('Reset EVERYTHING?')) { if (confirm('Are you really sure?')) { setData(createSeed()); setCart([]); } } };
-  const handleImport = (imported) => { setData(migrate(imported)); setCart([]); };
+  const handleImport = (shop) => { setBadRaw(null); setData(shop); setCart([]); };
+  const makeBackup = async () => {
+    const done = await saveFile(JSON.stringify(data, null, 2), 'print-shop-' + fileStamp() + '.json');
+    if (!done) return;
+    store.setRaw(BACKUP_AT_KEY, String(Date.now())); setBackupAt(Date.now());
+  };
+  const snoozeBackup = () => { const until = Date.now() + DAY_MS; store.setRaw(SNOOZE_KEY, String(until)); setSnoozedUntil(until); };
 
+  if (badRaw != null) return <RecoveryScreen raw={badRaw} onUse={handleImport} onStartNew={() => handleImport(createSeed())} />;
   if (!loaded || !data) return (<div className="min-h-screen bg-slate-50 flex items-center justify-center"><div className="text-center"><div className="spinner mx-auto mb-3"></div><div className="text-slate-600 font-semibold">Loading your shop…</div></div></div>);
 
   const tabs = [
@@ -1419,9 +1571,14 @@ function App() {
   const activeTab = tabs.find(t => t.id === tab);
   const todaySales = data.transactions.filter(t => t.type === 'sale' && new Date(t.date).toDateString() === new Date().toDateString()).reduce((s, t) => s + t.amount, 0);
 
+  const hasWork = data.products.length > 0 || data.transactions.length > 0;
+  const daysSinceBackup = Math.floor((Date.now() - backupAt) / DAY_MS);
+  const backupDue = hasWork && Date.now() > snoozedUntil && (!backupAt || daysSinceBackup >= BACKUP_EVERY_DAYS);
+
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
-      <header className="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between sticky top-0 z-20 shadow-sm">
+      <div className="sticky top-0 z-20">
+      <header className="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between shadow-sm">
         <div>
           <div className="text-xs text-slate-500 font-semibold uppercase tracking-wide">{activeTab && activeTab.emoji} {activeTab && activeTab.label}</div>
           <div className="text-lg font-extrabold text-slate-900">{data.settings.shopName}</div>
@@ -1433,13 +1590,30 @@ function App() {
           </div>
         )}
       </header>
+      {saveFailed ? (
+        <div role="alert" className="bg-red-600 text-white px-4 py-3">
+          <div className="font-bold flex items-center gap-2"><AlertTriangle className="w-5 h-5 flex-shrink-0" /> Not saved!</div>
+          <p className="text-sm mb-2">This device could not save your last changes, usually because its storage is full. If you close the app now, you lose them. Save a backup, then remove some photos.</p>
+          <div className="flex gap-2">
+            <button onClick={makeBackup} className="bg-white text-red-700 font-bold text-sm px-4 py-2 rounded-xl">Save backup</button>
+            <button onClick={() => setSaveFailed(!saveShop(data))} className="border-2 border-white/60 font-bold text-sm px-4 py-2 rounded-xl">Try again</button>
+          </div>
+        </div>
+      ) : backupDue && (
+        <div className="bg-amber-100 text-amber-900 px-4 py-2.5 flex items-center gap-2">
+          <p className="text-sm font-semibold flex-1">{backupAt ? 'Last backup was ' + daysSinceBackup + ' days ago.' : 'No backup yet.'} Your shop is saved only on this device.</p>
+          <button onClick={makeBackup} className="bg-amber-500 text-white font-bold text-sm px-3 py-2 rounded-xl flex-shrink-0">Back up</button>
+          <button onClick={snoozeBackup} className="font-bold text-sm px-2 py-2 flex-shrink-0">Later</button>
+        </div>
+      )}
+      </div>
       <main className="flex-1">
         {tab === 'sell' && <SellScreen data={data} cart={cart} setCart={setCart} onCheckout={() => setShowCheckout(true)} />}
         {tab === 'prints' && <PrintsScreen data={data} update={update} />}
         {tab === 'filaments' && <FilamentsScreen data={data} update={update} />}
         {tab === 'money' && <MoneyScreen data={data} update={update} />}
         {tab === 'stats' && <StatsScreen data={data} />}
-        {tab === 'settings' && <SettingsScreen data={data} update={update} onReset={reset} onImport={handleImport} />}
+        {tab === 'settings' && <SettingsScreen data={data} update={update} onReset={reset} onImport={handleImport} onBackup={makeBackup} backupAt={backupAt} />}
       </main>
       <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 shadow-lg z-20" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
         <div className="flex max-w-3xl mx-auto">
